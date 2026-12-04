@@ -278,10 +278,11 @@ One-shot setup script tailored to **Strix Halo** APUs (Ryzen AI Max / Max+, Rade
   * `OLLAMA_IGPU_ENABLE=1` — the critical flag that lets the iGPU be used at all
   * `OLLAMA_VULKAN=1` / `OLLAMA_LLM_LIBRARY=vulkan` — selects the Vulkan backend
   * `OLLAMA_NUM_GPU=999`, `GGML_VK_VISIBLE_DEVICES=0`, `GGML_VK_FORCE_MAX_ALLOC=1`
+  * `OLLAMA_KEEP_ALIVE=5m` — finite idle timeout so GTT is reclaimed between models (not `-1`)
   * `HSA_OVERRIDE_GFX_VERSION=11.5.1` — correct value for `gfx1151`
   * `HOME` / `OLLAMA_MODELS` for the service user, plus `SupplementaryGroups=render video`
 - **Automatically disables stale drop-ins** from older tooling (e.g. a leftover `rocm.conf` / `override.conf`) so they can't override the new configuration
-- Sets the **GTT kernel parameters** (`amdttm.pages_limit`, `amdttm.page_pool_size`) plus `amdgpu.gttsize`, auto-detecting whether your kernel uses the `amdttm` or `ttm` module name
+- Sets the **GTT kernel parameters** (`amdttm.pages_limit`, `amdttm.page_pool_size`) plus `amdgpu.gttsize`, auto-detecting whether your kernel uses the `amdttm` or `ttm` module name. The ceiling is **derived from detected RAM** (leaving headroom for the OS) and kept strictly below physical RAM — see the unified-memory hazard note below
 - **Auto-detects the bootloader** (systemd-boot vs. GRUB) and edits the right place; backs up the config first and verifies the edit took before regenerating
 - Adds both your login user and the `ollama` service user to the `render` / `video` groups
 - Optionally configures your login shell (bash profile sources the ROCm env)
@@ -303,12 +304,32 @@ sudo ./setup_strix_halo_ollama.sh
 
 | Variable          | Default      | Meaning                                              |
 | ----------------- | ------------ | ---------------------------------------------------- |
-| `GTT_PAGES`       | `28835840`   | GTT size in 4 KiB pages (≈ 110 GiB)                  |
-| `GTTSIZE_MIB`     | `110592`     | `amdgpu.gttsize` in MiB (≈ 108 GiB)                  |
-| `STRIX_GFX_VERSION` | `11.5.1`   | ROCm GFX override for gfx1151                         |
-| `TTM_MODULE`      | `amdttm`     | Fallback TTM module name (auto-detected at runtime)  |
+| `GTT_HEADROOM_GIB`  | `16`       | RAM (GiB) reserved for OS + containers; the rest is the ceiling |
+| `GTT_GIB`           | *(auto)*   | GTT ceiling in GiB; set to skip auto-sizing (else RAM − headroom) |
+| `GTTSIZE_MIB`       | *(auto)*   | `amdgpu.gttsize` in MiB (derived from `GTT_GIB`; set `""` to skip) |
+| `OLLAMA_KEEP_ALIVE` | `5m`       | How long a model stays resident after its last request         |
+| `VK_FORCE_MAX_ALLOC`| `1`        | Allow oversized single Vulkan allocations (`0` to disable)      |
+| `STRIX_GFX_VERSION` | `11.5.1`   | ROCm GFX override for gfx1151                                   |
+| `TTM_MODULE`        | `amdttm`   | Fallback TTM module name (auto-detected at runtime)            |
 
-Adjust `GTT_PAGES` / `GTTSIZE_MIB` to leave enough headroom for the OS on your RAM size.
+The GTT ceiling is **derived from detected RAM** (RAM − `GTT_HEADROOM_GIB`), matching the
+convention in `setup_vram_grub.sh` / `Memory_Optimizer.py`. To force a specific size, e.g.
+`GTT_GIB=64 sudo -E ./setup_strix_halo_ollama.sh`.
+
+> **⚠️ Unified-memory hazard (read this).** On Strix Halo the iGPU and CPU share one memory
+> pool, so the GTT ceiling **must stay strictly below physical RAM**. If the GPU may pin more
+> than exists, amdgpu/TTM allocates unreclaimable memory the OOM killer cannot free, and the
+> machine **hard-locks with no panic and no log** — this script previously shipped a hardcoded
+> ~110 GiB ceiling that did exactly that on a 94 GiB box during unattended runs. The ceiling is
+> now RAM-derived and the script refuses to apply one at or above physical RAM.
+>
+> Relatedly, `OLLAMA_KEEP_ALIVE=-1` (resident forever) is **not** used: a pinned model holds GTT
+> that the next (or a second, mixed) model must allocate on top of. A finite idle timeout lets
+> GTT be reclaimed between models.
+>
+> The ceiling only helps if a hung GPU can recover. If `nowatchdog` is on your kernel cmdline the
+> hardware watchdog is disabled and a lockup stays frozen until a manual power cycle — the script
+> now warns when it detects this. For unattended workloads, remove `nowatchdog`.
 
 **⚠️ GRUB note (multiple `GRUB_CMDLINE_LINUX_DEFAULT` lines):**
 If `/etc/default/grub` contains more than one `GRUB_CMDLINE_LINUX_DEFAULT` line, GRUB only

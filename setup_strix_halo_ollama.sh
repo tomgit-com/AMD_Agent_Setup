@@ -31,22 +31,54 @@ OLLAMA_SERVICE_USER="ollama"
 # (Harmless under Vulkan, useful if you ever switch Ollama to the ROCm build.)
 STRIX_GFX_VERSION="11.5.1"
 
-# GTT (Graphics Translation Table) sizing in 4 KiB pages.
+# How long Ollama keeps a model resident in GTT after its last request.
+# Do NOT use "-1" (resident forever): on unified memory a pinned model holds GTT
+# that the next model (or a mixed-model workload) must then allocate ON TOP of —
+# a fast path to over-commit and a hard lock. A finite idle timeout lets GTT be
+# reclaimed between models. Override via env (e.g. "30m", or "0" to unload at once).
+OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:-5m}"
+
+# Allow a single Vulkan allocation larger than the driver default — needed so a
+# large model fits in one GTT block on unified memory. Set VK_FORCE_MAX_ALLOC=0
+# to disable if you only run models that fit without it.
+VK_FORCE_MAX_ALLOC="${VK_FORCE_MAX_ALLOC:-1}"
+
+# GTT (Graphics Translation Table) sizing — RAM-aware, in 4 KiB pages.
 # Strix Halo uses GTT/UMA instead of a fixed VRAM carve-out, so this caps how
-# much system RAM the iGPU may borrow for model weights + KV cache.
-# Default below ~= 110 GiB. Tune to taste; leave headroom for the OS.
-#   110 GiB = 110 * 1024 * 1024 / 4 = 28835840 pages
-GTT_PAGES="28835840"
+# much system RAM the iGPU may borrow for model weights + KV cache. Because the
+# iGPU and CPU share ONE memory pool, this ceiling MUST stay strictly below
+# physical RAM. If the GPU may pin more memory than physically exists, amdgpu/TTM
+# grabs unreclaimable memory the OOM killer cannot free and the machine hard-locks
+# with no panic and no log (worse still if the hardware watchdog is off). A
+# hardcoded ceiling above RAM is exactly what caused overnight freezes. See README.
+#
+# The ceiling is DERIVED from detected RAM, matching this repo's convention
+# (see setup_vram_grub.sh / Memory_Optimizer.py: reserve RAM for the OS). Override:
+#   GTT_GIB          - set the ceiling explicitly in GiB (skips auto-sizing)
+#   GTT_HEADROOM_GIB - RAM to reserve for OS + containers (default 16)
+_mem_total_gib=$(awk '/^MemTotal:/ {printf "%d", $2/1024/1024}' /proc/meminfo)
+GTT_HEADROOM_GIB="${GTT_HEADROOM_GIB:-16}"
+if [ -z "${GTT_GIB:-}" ]; then
+    GTT_GIB=$(( _mem_total_gib - GTT_HEADROOM_GIB ))
+fi
+# Hard safety clamp: never let the ceiling reach physical RAM; keep an 8 GiB floor.
+if [ "$GTT_GIB" -ge "$_mem_total_gib" ]; then
+    GTT_GIB=$(( _mem_total_gib - GTT_HEADROOM_GIB ))
+fi
+[ "$GTT_GIB" -lt 8 ] && GTT_GIB=8
+#   pages = GiB * 1024 * 1024 / 4
+GTT_PAGES=$(( GTT_GIB * 1024 * 1024 / 4 ))
 
 # TTM module name. On the CachyOS kernel (AMD patchset) the module is "amdttm",
 # so the parameters are amdttm.pages_limit / amdttm.page_pool_size. Mainline
 # kernels use plain "ttm". Auto-detected at runtime; this is just the fallback.
 TTM_MODULE="amdttm"
 
-# amdgpu.gttsize is an independent GTT cap in MiB and works regardless of the
-# ttm module name. Set to roughly match GTT_PAGES (~108 GiB) as a belt-and-braces
-# value. Set to empty string to skip.
-GTTSIZE_MIB="110592"
+# amdgpu.gttsize (MiB) is an independent GTT cap that works regardless of the
+# ttm module name — derived from GTT_GIB above as a belt-and-braces companion to
+# GTT_PAGES. Set GTTSIZE_MIB="" in the environment to skip emitting it.
+#   MiB = GiB * 1024
+GTTSIZE_MIB="${GTTSIZE_MIB-$(( GTT_GIB * 1024 ))}"
 
 # ROCm tooling packages (NOT the inference runtime — that's Ollama's job).
 ROCM_PACKAGES=(
@@ -273,6 +305,22 @@ find_grub_cfg() {
 configure_gtt_kernel_params() {
     hdr "Configuring GTT kernel parameters"
 
+    log "Detected RAM: ${_mem_total_gib} GiB | reserving ${GTT_HEADROOM_GIB} GiB for OS"
+    log "GTT ceiling: ${GTT_GIB} GiB (${GTT_PAGES} pages${GTTSIZE_MIB:+, amdgpu.gttsize=${GTTSIZE_MIB} MiB})"
+    if [ "$GTT_GIB" -ge "$_mem_total_gib" ]; then
+        warn "GTT ceiling is NOT below physical RAM — refusing (this risks a hard lock)."
+        return 1
+    fi
+
+    # The GTT ceiling only protects you if a hung GPU can still recover. 'nowatchdog'
+    # disables the hardware watchdog, so a lockup stays frozen until a manual power
+    # cycle — a real hazard for unattended runs.
+    if grep -qw nowatchdog /proc/cmdline 2>/dev/null; then
+        warn "'nowatchdog' is on the current kernel cmdline: the hardware watchdog is"
+        warn "disabled, so a GPU/kernel hang will NOT self-recover. For unattended"
+        warn "workloads, consider removing 'nowatchdog' from your bootloader cmdline."
+    fi
+
     local ttm
     ttm=$(detect_ttm_module)
     log "TTM module for this kernel: ${ttm}"
@@ -440,6 +488,12 @@ configure_ollama_service() {
 [Service]
 # Clear any inline env inherited from other drop-ins, then set ours cleanly.
 Environment=
+# --- Container bridge: bind to all interfaces so the CVE-Bench agent container
+#     can reach Ollama over the docker bridge. MUST sit AFTER the Environment=
+#     reset above, or it gets wiped. ---
+Environment="OLLAMA_HOST=0.0.0.0:11434"
+# Keep models evictable via a finite idle timeout — see OLLAMA_KEEP_ALIVE config.
+Environment="OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE}"
 # --- Backend selection: Vulkan ---
 Environment="OLLAMA_VULKAN=1"
 Environment="OLLAMA_LLM_LIBRARY=vulkan"
@@ -450,8 +504,8 @@ Environment="OLLAMA_NUM_GPU=999"
 # --- Vulkan device selection (single iGPU = index 0) ---
 Environment="GGML_VK_VISIBLE_DEVICES=0"
 # Allow a single allocation larger than the default Vulkan max — needed so big
-# models fit in one GTT block on unified memory.
-Environment="GGML_VK_FORCE_MAX_ALLOC=1"
+# models fit in one GTT block on unified memory (see VK_FORCE_MAX_ALLOC config).
+Environment="GGML_VK_FORCE_MAX_ALLOC=${VK_FORCE_MAX_ALLOC}"
 # --- Model storage / home for the service user ---
 Environment="HOME=/var/lib/ollama"
 Environment="OLLAMA_MODELS=/var/lib/ollama"
@@ -472,6 +526,34 @@ EOF
     systemctl enable ollama &>/dev/null && ok "Service enabled" || true
     systemctl restart ollama
     ok "Service restarted"
+}
+
+# ----------------------------------------------------------------------------
+# Firewall: Ollama is bound to 0.0.0.0 (so docker compose networks can reach it),
+# so scope port 11434 to the docker subnets and block it from the LAN. Loopback
+# stays open (ufw allows lo implicitly), so the local `ollama` CLI is unaffected.
+# Docker compose networks use gateways across 172.16.0.0/12 (e.g. 172.21.0.1),
+# NOT just the default bridge 172.17.0.1 — hence the /12 scope.
+# ----------------------------------------------------------------------------
+configure_ollama_firewall() {
+    hdr "Scoping Ollama (:11434) to the docker subnet"
+
+    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        # Order matters: ufw evaluates top-down, first match wins. The specific
+        # allow is added first so docker traffic matches it; the broad deny below
+        # then blocks every other source (the LAN) regardless of default policy.
+        ufw allow from 172.16.0.0/12 to any port 11434 proto tcp
+        ufw deny 11434/tcp
+        ufw reload
+        ok "ufw: docker subnet -> 11434 allowed, LAN denied"
+    elif command -v firewall-cmd &>/dev/null && firewall-cmd --state &>/dev/null; then
+        firewall-cmd --permanent --zone=trusted --add-source=172.16.0.0/12
+        firewall-cmd --reload
+        ok "firewalld: docker subnet (172.16.0.0/12) trusted"
+    else
+        warn "No active ufw/firewalld detected. Ollama is on 0.0.0.0:11434 — on"
+        warn "untrusted networks add a rule so only 172.16.0.0/12 can reach 11434."
+    fi
 }
 
 # ----------------------------------------------------------------------------
@@ -553,6 +635,8 @@ print_summary() {
     echo "  iGPU enabled:       OLLAMA_IGPU_ENABLE=1"
     echo "  GTT kernel params:  amdttm pages_limit/page_pool_size = ${GTT_PAGES} (~110 GiB)"
     echo "  Service drop-in:    /etc/systemd/system/ollama.service.d/strix-halo.conf"
+    echo "  Host binding:       OLLAMA_HOST=0.0.0.0:11434 (for the CVE-Bench agent container)"
+    echo "  Firewall:           :11434 allowed from 172.16.0.0/12 (docker), denied from LAN"
     echo ""
     echo "  >>> REBOOT REQUIRED <<<"
     echo "  The amdttm kernel parameters and render-group membership only take"
@@ -591,6 +675,7 @@ main() {
     configure_gtt_kernel_params
     configure_rocm_env
     configure_ollama_service
+    configure_ollama_firewall
     configure_user_bash_profile
     change_shell_to_bash
     verify
