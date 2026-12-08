@@ -44,13 +44,23 @@ if [ "$EUID" -ne 0 ]; then
 fi
 [ -f "$GRUB_FILE" ] || { echo "No $GRUB_FILE (not a GRUB system?). Add the params to your bootloader manually: ${STABILITY_PARAMS[*]}"; exit 1; }
 
-# Same awk upsert used by setup_vram_grub.sh: replace param if present, else append.
+# awk upsert: replace param if present, else append — to EXACTLY ONE line.
+# Prefer GRUB_CMDLINE_LINUX_DEFAULT, fall back to GRUB_CMDLINE_LINUX only if the
+# _DEFAULT line is absent. (Matching both — as a naive /^GRUB_CMDLINE_LINUX(_DEFAULT)?/
+# does — writes the param twice and it shows up duplicated in /proc/cmdline.)
 update_grub_cmdline_param() {
-  local grub_file=$1 param_name=$2 param_value=$3 temp_file
+  local grub_file=$1 param_name=$2 param_value=$3 temp_file target_key
+  if grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT="' "$grub_file"; then
+    target_key="GRUB_CMDLINE_LINUX_DEFAULT"
+  elif grep -qE '^GRUB_CMDLINE_LINUX="' "$grub_file"; then
+    target_key="GRUB_CMDLINE_LINUX"
+  else
+    return 1
+  fi
   temp_file=$(mktemp)
-  if ! awk -v param_name="$param_name" -v param_value="$param_value" '
-    BEGIN { updated = 0 }
-    /^GRUB_CMDLINE_LINUX(_DEFAULT)?="/ {
+  if ! awk -v key="$target_key" -v param_name="$param_name" -v param_value="$param_value" '
+    BEGIN { updated = 0; pat = "^" key "=\"" }
+    (updated == 0) && ($0 ~ pat) {
       line = $0
       sub(" " param_name "=[^\"]*", "", line)
       sub(/"$/, " " param_name "=" param_value "\"", line)
