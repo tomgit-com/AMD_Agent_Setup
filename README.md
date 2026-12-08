@@ -367,6 +367,49 @@ The `ollama` user must be in the `render` (and ideally `video`) group.
 
 ---
 
+### 6. GPU Stability — gfx1151 hard-freeze fix + sampler
+
+On Strix Halo (gfx1151) a GPU **gfx-ring timeout under sustained load** can take the
+*whole machine* down as a **hard freeze** — no kernel panic, no thermal event, no
+GPU-reset trace, nothing in the journal (it just stops), requiring a power cycle.
+Observed here across multi-hour local-inference runs.
+
+**Fix — `setup_gpu_stability.sh`** (sets `amdgpu.gpu_recovery=1` in the GRUB cmdline):
+
+```bash
+sudo ./setup_gpu_stability.sh      # then REBOOT
+cat /proc/cmdline | grep -o 'amdgpu[^ ]*'   # verify gpu_recovery=1 is present
+```
+
+With recovery forced on, a ring timeout becomes a **MODE2 GPU reset the system
+survives**: only the GPU workload (one process) dies, the machine stays up, and the
+kernel writes a ring-timeout trace **and a devcoredump** (`/sys/class/drm/card*/device/devcoredump/data`)
+so the hang is finally diagnosable. `EXPERIMENTAL=1 sudo ./setup_gpu_stability.sh`
+additionally tries `amdgpu.dcdebugmask=0x10` + `amdgpu.mes=0` (only after testing the
+default alone — may affect performance).
+
+**Stay on Vulkan, not ROCm, for stability.** The ring hang is below the inference API,
+so the backend won't prevent it — but on gfx1151 ROCm is the historically crash-prone
+path (page faults, silent CPU fallback, GPU hangs) while Vulkan is stable. The late-2025
+**linux-firmware MES bug** hit *ROCm only* (Vulkan was unaffected) and is fixed from
+firmware `20260110` onward — check with `pacman -Q linux-firmware` (want ≥ `1:20260110`).
+
+**Sampler — `gpu_stability_monitor.sh`** (run alongside a long job to capture state):
+
+```bash
+nohup ./gpu_stability_monitor.sh 5 > /dev/null 2>&1 &   # samples every 5s, flushes to disk
+# logs ~/gpu_stability_<host>_<ts>.log: temp, GPU busy%, sclk, power, VRAM/GTT, mem%, load
+pkill -f gpu_stability_monitor                           # stop
+```
+
+Each line is `sync`'d to disk, so the **last line before a freeze** shows temp/power/clocks
+at the moment of death — the evidence a hard freeze otherwise destroys.
+
+Refs: Framework community thread 82310 (gfx1151 ring timeout → `gpu_recovery=1` recovers via
+MODE2); hardware-corner.net Strix-Halo ROCm firmware fix (the separate, ROCm-only firmware bug).
+
+---
+
 ## Supported Hardware
 
 - **GPU Memory Allocator:** AMD APUs with shared memory (Ryzen AI Max+ Pro 395, Ryzen 7/5 with Radeon Graphics, etc.)
