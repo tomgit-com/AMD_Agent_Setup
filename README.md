@@ -367,14 +367,26 @@ The `ollama` user must be in the `render` (and ideally `video`) group.
 
 ---
 
-### 6. GPU Stability — gfx1151 hard-freeze fix + sampler
+### 6. GPU Stability — gfx1151 sampler (+ gpu_recovery flag)
 
-On Strix Halo (gfx1151) a GPU **gfx-ring timeout under sustained load** can take the
+> **Update 2026-12-09 — the gfx-ring-timeout theory below did NOT hold; treat it as a lead,
+> not a fix.** On a box that kept hard-freezing in multi-hour runs, forcing
+> `amdgpu.gpu_recovery=1` did **not** prevent the freeze, and it produced **no devcoredump and
+> no ring-timeout trace**. The sampler (further down) showed the **GPU healthy at the instant of
+> the freeze** — full load, normal temps/power — and idling only *afterward*, because the hung
+> machine stopped feeding it. So at least one class of these freezes is **not** a GPU-load ring
+> timeout. `gpu_recovery=1` is harmless (leave it on — it genuinely helps a *real* ring timeout),
+> but if it doesn't fix your freeze, the cause is elsewhere: set up a hardware watchdog so the
+> box auto-reboots, and `kernel.panic_on_oops=1` + a `ramoops`/pstore region so the next hang
+> leaves a trace. The **sampler below is the useful part** — it's what proved the GPU innocent.
+
+On Strix Halo (gfx1151) a GPU **gfx-ring timeout under sustained load** *can* take the
 *whole machine* down as a **hard freeze** — no kernel panic, no thermal event, no
-GPU-reset trace, nothing in the journal (it just stops), requiring a power cycle.
-Observed here across multi-hour local-inference runs.
+GPU-reset trace, nothing in the journal (it just stops), requiring a power cycle. This was our
+first hypothesis for freezes observed across multi-hour local-inference runs (but see the
+update above — it did not explain ours).
 
-**Fix — `setup_gpu_stability.sh`** (sets `amdgpu.gpu_recovery=1` in the GRUB cmdline):
+**`setup_gpu_stability.sh`** sets `amdgpu.gpu_recovery=1` in the GRUB cmdline:
 
 ```bash
 sudo ./setup_gpu_stability.sh      # then REBOOT
